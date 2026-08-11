@@ -6,9 +6,8 @@ import { join } from 'path';
 import { RemoteOptions, SyncService } from './services/sync-service';
 import { ImportService } from './services/import-service';
 import { PathService } from './services/path-service';
+import { CodexSyncService } from './services/codex-sync-service';
 import { serve, serveFromSyncDir } from './web/server';
-import { OpenCodeWriter } from './opencode-writer';
-import { CodexCLIImportStrategy } from './importers/codex-cli';
 
 const program = new Command();
 const syncService = new SyncService();
@@ -144,24 +143,8 @@ program
         throw new Error(`Codex CLI directory is invalid or does not contain state_*.sqlite and sessions: ${configuredCodexPath}`);
       }
 
-      if (codexPath) {
-        const dbPath = join(opencodePath, '..', 'opencode.db');
-        console.log(chalk.blue('Auto-importing Codex CLI conversations into database...'));
-        const strategy = new CodexCLIImportStrategy('');
-        const result = await strategy.import(codexPath);
-        if (result.imported.length > 0) {
-          const writer = new OpenCodeWriter(dbPath);
-          let imported = 0, skipped = 0;
-          for (const conv of result.imported) {
-            if (writer.writeConversation(conv, 'codex')) imported++; else skipped++;
-          }
-          writer.close();
-          console.log(chalk.green(`  ✓ Imported ${imported} conversation(s)` + (skipped ? ` (${skipped} skipped)` : '')));
-        }
-      }
-
       console.log(chalk.blue(`Starting OpenCode Web UI on port ${port}...`));
-      await serve(opencodePath, port, options.syncDir || undefined);
+      await serve(opencodePath, port, options.syncDir || undefined, codexPath);
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : error);
       process.exit(1);
@@ -170,7 +153,7 @@ program
 
 program
   .command('sync-codex [codex-path]')
-  .description('Import Codex CLI conversations into opencode.db (uses CODEX_HOME when omitted)')
+  .description('Synchronize Codex CLI conversations into opencode.db (uses CODEX_HOME when omitted)')
   .option('--db-path <path>', 'Path to opencode.db (default: auto-detect)')
   .action(async (codexPathArg, options) => {
     try {
@@ -188,36 +171,19 @@ program
         dbPath = join(opencodePath, '..', 'opencode.db');
       }
 
-      console.log(chalk.blue('Reading Codex conversations...'));
-      const strategy = new CodexCLIImportStrategy('');
-      const result = await strategy.import(codexPath);
+      const syncResult = await new CodexSyncService(dbPath, codexPath).sync();
 
-      if (result.imported.length === 0) {
+      if (syncResult.discovered === 0) {
         console.log(chalk.yellow('No conversations found.'));
         return;
       }
 
-      console.log(chalk.blue(`Found ${result.imported.length} conversations, writing to ${dbPath}...`));
-
-      const writer = new OpenCodeWriter(dbPath);
-      let imported = 0;
-      let skipped = 0;
-
-      for (const conv of result.imported) {
-        const id = writer.writeConversation(conv, 'codex');
-        if (id) {
-          imported++;
-        } else {
-          skipped++;
-        }
-      }
-
-      const stats = writer.getStats();
-      writer.close();
-
-      console.log(chalk.green(`✓ Imported ${imported} conversation(s) into opencode.db`));
-      if (skipped > 0) console.log(chalk.gray(`  ${skipped} already existed, skipped`));
-      console.log(chalk.gray(`  DB stats: ${stats.sessions} sessions, ${stats.messages} messages, ${stats.parts} parts`));
+      console.log(chalk.blue(`Found ${syncResult.discovered} conversations in ${codexPath}.`));
+      console.log(chalk.green(
+        `✓ Codex refresh complete: ${syncResult.created} created, ${syncResult.updated} updated, ${syncResult.skipped} unchanged, ${syncResult.excluded} internal excluded`
+      ));
+      if (syncResult.archived > 0) console.log(chalk.gray(`  ${syncResult.archived} conversation(s) archived because their rollout files were unavailable`));
+      if (syncResult.warnings > 0) console.log(chalk.yellow(`  ${syncResult.warnings} warning(s)`));
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : error);
       process.exit(1);

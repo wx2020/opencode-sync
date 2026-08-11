@@ -195,8 +195,24 @@ Codex CLI conversations into `opencode.db` and marks them as `codex`. The Web
 UI reads only the database and provides `opencode` and `codex` source filters.
 The selected source and project are also applied to conversation lists and
 search results.
+Internal Codex review sessions (`codex-auto-review` / guardian subagents) stay
+in the database as `codex-internal`, but are excluded from lists, details, and
+search results. Their original user-facing conversations remain available.
+
+同步器会根据 Codex 线程的 `model=codex-auto-review`，或来源元数据中的
+`subagent.other=guardian` 识别内部审查会话。已导入的内部记录不会被删除，而是
+标记为 `codex-internal`；后续刷新会持续将它们从项目统计、会话列表、详情接口和
+全文搜索中排除。被审查的原始用户会话不会受到影响。刷新日志中的
+`internal excluded` 表示本次识别出的内部会话数量。
+
 Use `--codex-path <path>` to override it. To import them without starting the
 web UI, run `opencode-sync sync-codex`.
+
+每次打开或刷新 Web UI 页面时，页面会先调用 `/api/refresh`：重新打开并读取
+OpenCode 数据库，同时重新扫描 Codex 数据源。已有 Codex 会话会按会话 ID 更新
+标题、时间和消息内容，新会话会追加到数据库，然后页面再加载项目和会话列表。
+如果 Codex 写入失败，Web UI 会继续使用数据库中的现有内容，并在刷新结果和服务
+日志中记录告警，不会因为单个数据源失败而退出。
 
 ## Tech Stack
 
@@ -277,6 +293,11 @@ the process or remove the startup task:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\webui.ps1 -Action stop
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\webui.ps1 -Action remove-task
 ```
+
+The launcher verifies `/api/sources` before recording the PID. It can adopt a
+healthy instance when the PID file is stale, rejects an unrelated process that
+already occupies the configured port, and reports recent logs when startup
+fails its health check.
 
 ## License
 

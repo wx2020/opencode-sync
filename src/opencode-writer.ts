@@ -5,6 +5,13 @@ import { randomUUID } from 'crypto';
 const VERSION = '0.144.6';
 const EMPTY_SANDBOXES = '[]';
 
+export type ConversationWriteAction = 'created' | 'updated' | 'skipped';
+
+export interface ConversationWriteResult {
+  id: string;
+  action: ConversationWriteAction;
+}
+
 function generateId(prefix: string): string {
   return prefix + randomUUID().replace(/-/g, '');
 }
@@ -32,67 +39,102 @@ export class OpenCodeWriter {
     this.db.close();
   }
 
-  conversationExists(id: string): boolean {
-    const row = this.db.prepare('SELECT 1 FROM session WHERE id = ?').get(id);
-    return !!row;
-  }
-
-  writeConversation(conv: Conversation, agent = 'opencode'): string | null {
-    if (this.conversationExists(conv.id)) {
-      this.markConversationAgent(conv.id, agent);
-      return null;
+  writeConversation(conv: Conversation, agent = 'opencode'): ConversationWriteResult {
+    const existing = this.db.prepare('SELECT agent, time_updated FROM session WHERE id = ?').get(conv.id) as { agent?: string | null; time_updated?: number } | undefined;
+    const existingAgent = existing?.agent?.toLowerCase();
+    if (existing && agent === 'codex' && existingAgent && !['codex', 'codex-internal'].includes(existingAgent)) {
+      return { id: conv.id, action: 'skipped' };
     }
 
     const projectId = this.ensureProject(conv.metadata.directory);
     const sessionId = conv.id;
     const now = conv.metadata.updated || conv.metadata.created;
-
-    this.db.prepare(`
-      INSERT INTO session (id, project_id, slug, ${this.sessionPathColumn}, title, version, time_created, time_updated, agent, model)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      sessionId,
-      projectId,
-      generateSlug(),
-      conv.metadata.directory || '',
-      conv.metadata.title || 'Untitled',
-      VERSION,
-      conv.metadata.created || now,
-      now,
-      agent,
-      ''
-    );
-
-    for (const msg of conv.messages) {
-      const msgId = generateId('msg_');
-      const msgData = JSON.stringify({
-        role: msg.role,
-        time: { created: msg.time.created },
-        summary: msg.summary?.body ? { body: msg.summary.body.substring(0, 200) } : {}
-      });
-
-      this.db.prepare(`
-        INSERT INTO message (id, session_id, time_created, time_updated, data)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(msgId, sessionId, msg.time.created, msg.time.created, msgData);
-
-      const body = msg.summary?.body || '';
-      if (body) {
-        const partId = generateId('prt_');
-        const partData = JSON.stringify({ type: 'text', text: body });
-
-        this.db.prepare(`
-          INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(partId, msgId, sessionId, msg.time.created, msg.time.created, partData);
-      }
+    const sameAgent = existing?.agent?.toLowerCase() === agent.toLowerCase();
+    if (existing && sameAgent && (existing.time_updated || 0) >= now) {
+      return { id: sessionId, action: 'skipped' };
     }
 
-    return sessionId;
+    const write = this.db.transaction(() => {
+      if (existing) {
+        this.db.prepare(`
+          UPDATE session
+          SET project_id = ?, ${this.sessionPathColumn} = ?, title = ?,
+              time_created = ?, time_updated = ?, agent = ?
+          WHERE id = ?
+        `).run(
+          projectId,
+          conv.metadata.directory || '',
+          conv.metadata.title || 'Untitled',
+          conv.metadata.created || now,
+          now,
+          agent,
+          sessionId
+        );
+        this.db.prepare('DELETE FROM part WHERE session_id = ?').run(sessionId);
+        this.db.prepare('DELETE FROM message WHERE session_id = ?').run(sessionId);
+      } else {
+        this.db.prepare(`
+          INSERT INTO session (id, project_id, slug, ${this.sessionPathColumn}, title, version, time_created, time_updated, agent, model)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          sessionId,
+          projectId,
+          generateSlug(),
+          conv.metadata.directory || '',
+          conv.metadata.title || 'Untitled',
+          VERSION,
+          conv.metadata.created || now,
+          now,
+          agent,
+          ''
+        );
+      }
+
+      for (const msg of conv.messages) {
+        const msgId = generateId('msg_');
+        const msgData = JSON.stringify({
+          role: msg.role,
+          time: { created: msg.time.created },
+          summary: msg.summary?.body ? { body: msg.summary.body.substring(0, 200) } : {}
+        });
+
+        this.db.prepare(`
+          INSERT INTO message (id, session_id, time_created, time_updated, data)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(msgId, sessionId, msg.time.created, msg.time.created, msgData);
+
+        const body = msg.summary?.body || '';
+        if (body) {
+          const partId = generateId('prt_');
+          const partData = JSON.stringify({ type: 'text', text: body });
+
+          this.db.prepare(`
+            INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(partId, msgId, sessionId, msg.time.created, msg.time.created, partData);
+        }
+      }
+    });
+
+    write();
+    return { id: sessionId, action: existing ? 'updated' : 'created' };
   }
 
-  markConversationAgent(id: string, agent: string): void {
-    this.db.prepare('UPDATE session SET agent = ? WHERE id = ?').run(agent, id);
+  markConversationAgents(ids: string[], agent: string): number {
+    if (ids.length === 0) return 0;
+
+    const update = this.db.prepare(`
+      UPDATE session
+      SET agent = ?
+      WHERE id = ?
+        AND LOWER(COALESCE(agent, '')) IN ('codex', 'codex-internal')
+    `);
+    const markAll = this.db.transaction((sessionIds: string[]) => {
+      let changed = 0;
+      for (const id of sessionIds) changed += update.run(agent, id).changes;
+      return changed;
+    });
+    return markAll(ids);
   }
 
   private ensureProject(directory: string): string {

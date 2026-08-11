@@ -36,6 +36,10 @@ interface ParsedMessage {
   msgId?: string;
 }
 
+export interface CodexImportResult extends ImportResult {
+  excluded: string[];
+}
+
 export class CodexCLIImportStrategy extends BaseImportStrategy {
   format = 'codex-cli';
 
@@ -65,23 +69,29 @@ export class CodexCLIImportStrategy extends BaseImportStrategy {
     }
   }
 
-  async import(sourcePath: string, _options: ImportOptions = {}): Promise<ImportResult> {
+  async import(sourcePath: string, _options: ImportOptions = {}): Promise<CodexImportResult> {
     const imported: Conversation[] = [];
     const archived: RawConversation[] = [];
     const warnings: ImportWarning[] = [];
+    const excluded: string[] = [];
 
     try {
       const files = await fs.readdir(sourcePath);
       const dbFile = files.find(f => f.startsWith('state_') && f.endsWith('.sqlite'));
       if (!dbFile) {
         warnings.push(this.createWarning('conversion_error', 'No state_*.sqlite database found in codex directory'));
-        return this.createImportResult(imported, archived, warnings, sourcePath);
+        return { ...this.createImportResult(imported, archived, warnings, sourcePath), excluded };
       }
 
       const dbPath = join(sourcePath, dbFile);
       const threads = await this.getThreads(dbPath);
 
       for (const thread of threads) {
+        if (this.isInternalReviewThread(thread)) {
+          excluded.push(thread.id);
+          continue;
+        }
+
         try {
           const conv = await this.convertThreadToConversation(thread, sourcePath);
           if (conv) {
@@ -113,7 +123,18 @@ export class CodexCLIImportStrategy extends BaseImportStrategy {
       ));
     }
 
-    return this.createImportResult(imported, archived, warnings, sourcePath);
+    return { ...this.createImportResult(imported, archived, warnings, sourcePath), excluded };
+  }
+
+  private isInternalReviewThread(thread: CodexThread): boolean {
+    if ((thread.model || '').toLowerCase().startsWith('codex-auto-review')) return true;
+
+    try {
+      const source = JSON.parse(thread.source || '{}') as { subagent?: { other?: unknown } };
+      return String(source.subagent?.other || '').toLowerCase() === 'guardian';
+    } catch {
+      return false;
+    }
   }
 
   private async getThreads(dbPath: string): Promise<CodexThread[]> {

@@ -50,17 +50,136 @@ function Get-ManagedWebProcess {
   }
 
   $processId = [int]$rawId
-  $candidate = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
-  if (-not $candidate -or -not $candidate.CommandLine) {
-    return $null
+  $candidate = $null
+  try {
+    $candidate = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction Stop
+  } catch {
+    # Some scheduled-task contexts cannot query Win32_Process command lines.
   }
 
-  $commandLine = ($candidate.CommandLine -replace '/', '\').ToLowerInvariant()
-  if ($commandLine.Contains($cliMarker)) {
-    return $candidate
+  if ($candidate -and $candidate.CommandLine) {
+    $commandLine = ($candidate.CommandLine -replace '/', '\').ToLowerInvariant()
+    if ($commandLine.Contains($cliMarker)) {
+      return $candidate
+    }
+  }
+
+  $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+  if ($process -and $process.ProcessName -eq 'node') {
+    $pidTimestamp = (Get-Item -LiteralPath $pidFile).LastWriteTime
+    if ($process.StartTime -ge $pidTimestamp.AddMinutes(-1) -and $process.StartTime -le $pidTimestamp.AddSeconds(10)) {
+      return [pscustomobject]@{ ProcessId = $process.Id }
+    }
   }
 
   return $null
+}
+
+function Get-ListeningProcessId {
+  $pattern = "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$"
+  foreach ($line in (& netstat.exe -ano -p TCP 2>$null)) {
+    if ($line -match $pattern) {
+      return [int]$Matches[1]
+    }
+  }
+  return $null
+}
+
+function Test-WebUiHealthy {
+  try {
+    $response = Invoke-WebRequest `
+      -Uri "http://127.0.0.1:$Port/api/sources" `
+      -UseBasicParsing `
+      -TimeoutSec 2 `
+      -ErrorAction Stop
+    return $response.StatusCode -eq 200 -and $response.Content.Contains('"sources"')
+  } catch {
+    return $false
+  }
+}
+
+function Get-LogTail {
+  $lines = @()
+  if (Test-Path -LiteralPath $stdoutLog -PathType Leaf) {
+    $lines += Get-Content -LiteralPath $stdoutLog -Tail 20
+  }
+  if (Test-Path -LiteralPath $stderrLog -PathType Leaf) {
+    $lines += Get-Content -LiteralPath $stderrLog -Tail 20
+  }
+  if ($lines.Count -eq 0) {
+    return '(no log output)'
+  }
+  return ($lines -join [Environment]::NewLine)
+}
+
+function Save-ManagedPid([int]$ProcessId) {
+  Set-Content -LiteralPath $pidFile -Value $ProcessId -NoNewline
+}
+
+function Adopt-HealthyWebUi {
+  if (-not (Test-WebUiHealthy)) {
+    return $null
+  }
+
+  $listeningProcessId = Get-ListeningProcessId
+  if ($listeningProcessId) {
+    Save-ManagedPid $listeningProcessId
+    return [pscustomobject]@{ ProcessId = $listeningProcessId }
+  }
+
+  return $null
+}
+
+function Wait-WebUiHealthy($WebProcess, [int]$TimeoutSeconds = 20) {
+  $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $WebProcess.Refresh()
+    if ($WebProcess.HasExited) {
+      return $false
+    }
+    if (Test-WebUiHealthy) {
+      return $true
+    }
+    Start-Sleep -Milliseconds 500
+  }
+
+  return $false
+}
+
+function Stop-HealthyWebUiByPort {
+  if (-not (Test-WebUiHealthy)) {
+    return $false
+  }
+
+  $listeningProcessId = Get-ListeningProcessId
+  if ($listeningProcessId) {
+    Stop-Process -Id $listeningProcessId -Force
+    Write-Output "OpenCode Sync Web UI stopped (PID $listeningProcessId)."
+    return $true
+  }
+
+  return $false
+}
+
+function Get-RunningWebProcess {
+  $managedProcess = Get-ManagedWebProcess
+  if ($managedProcess) {
+    return $managedProcess
+  }
+
+  $adoptedProcess = Adopt-HealthyWebUi
+  if ($adoptedProcess) {
+    return $adoptedProcess
+  }
+
+  return $null
+}
+
+function Assert-PortAvailable {
+  $listeningProcessId = Get-ListeningProcessId
+  if ($listeningProcessId) {
+    throw "Port $Port is already occupied by PID $listeningProcessId, but it is not a healthy OpenCode Sync Web UI."
+  }
 }
 
 function Remove-PidFile {
@@ -86,13 +205,14 @@ function Start-WebUi {
     throw "Built CLI not found: $distCli. Run npm.cmd run build first."
   }
 
-  $managedProcess = Get-ManagedWebProcess
+  $managedProcess = Get-RunningWebProcess
   if ($managedProcess) {
     Write-Output "OpenCode Sync Web UI is already running (PID $($managedProcess.ProcessId))."
     return
   }
 
   Remove-PidFile
+  Assert-PortAvailable
   New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 
   $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
@@ -106,7 +226,15 @@ function Start-WebUi {
     -WindowStyle Hidden `
     -PassThru
 
-  Set-Content -LiteralPath $pidFile -Value $webProcess.Id -NoNewline
+  if (-not (Wait-WebUiHealthy $webProcess)) {
+    $webProcess.Refresh()
+    if (-not $webProcess.HasExited) {
+      Stop-Process -Id $webProcess.Id -Force
+    }
+    throw "OpenCode Sync Web UI failed its startup health check. Logs:`n$(Get-LogTail)"
+  }
+
+  Save-ManagedPid $webProcess.Id
   Write-Output "OpenCode Sync Web UI started (PID $($webProcess.Id), port $Port)."
   Write-Output "Logs: $stdoutLog and $stderrLog"
 }
@@ -116,6 +244,8 @@ function Stop-WebUi {
   if ($managedProcess) {
     Stop-Process -Id ([int]$managedProcess.ProcessId) -Force
     Write-Output "OpenCode Sync Web UI stopped (PID $($managedProcess.ProcessId))."
+  } elseif (Stop-HealthyWebUiByPort) {
+    # The healthy instance was adopted by port because its PID file was stale.
   } else {
     Write-Output 'OpenCode Sync Web UI is not running or its PID file is stale.'
   }

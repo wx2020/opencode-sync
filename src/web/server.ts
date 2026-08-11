@@ -4,6 +4,7 @@ import { basename, join } from 'path';
 import { readFileSync, readdirSync, existsSync } from 'fs';
 import { createClient, WebDAVClient } from 'webdav';
 import { OpenCodeStorage } from '../opencode';
+import { CodexSyncResult, CodexSyncService } from '../services/codex-sync-service';
 import { SearchIndex, SearchResult } from './search';
 import { Conversation } from '../types';
 
@@ -13,6 +14,17 @@ interface ConvSummary {
 
 interface ProjectInfo {
   name: string; count: number; lastUpdated: number;
+}
+
+export interface SourceRefreshResult {
+  opencode: {
+    refreshed: boolean;
+  };
+  codex?: CodexSyncResult;
+  errors: Array<{
+    source: 'opencode' | 'codex';
+    message: string;
+  }>;
 }
 
 interface ConversationProvider {
@@ -31,11 +43,21 @@ class SQLiteProvider implements ConversationProvider {
   constructor(storagePath: string) {
     this.storage = new OpenCodeStorage(storagePath);
     this.storagePath = storagePath;
+    this.sessionPathColumn = this.detectSessionPathColumn();
+  }
 
-    const db = new Database(join(storagePath, '..', 'opencode.db'), { readonly: true });
-    const columns = db.prepare('PRAGMA table_info(session)').all() as { name: string }[];
-    db.close();
-    this.sessionPathColumn = columns.some(c => c.name === 'directory') ? 'directory' : 'path';
+  refresh(): void {
+    this.sessionPathColumn = this.detectSessionPathColumn();
+  }
+
+  private detectSessionPathColumn(): 'directory' | 'path' {
+    const db = new Database(join(this.storagePath, '..', 'opencode.db'), { readonly: true });
+    try {
+      const columns = db.prepare('PRAGMA table_info(session)').all() as { name: string }[];
+      return columns.some(c => c.name === 'directory') ? 'directory' : 'path';
+    } finally {
+      db.close();
+    }
   }
 
   private projectName(dir: string): string {
@@ -44,8 +66,8 @@ class SQLiteProvider implements ConversationProvider {
 
   private sourceCondition(source?: string): string {
     if (source === 'codex') return "LOWER(COALESCE(s.agent, '')) = 'codex'";
-    if (source === 'opencode') return "LOWER(COALESCE(s.agent, '')) <> 'codex'";
-    return '1 = 1';
+    if (source === 'opencode') return "LOWER(COALESCE(s.agent, '')) NOT IN ('codex', 'codex-internal')";
+    return "LOWER(COALESCE(s.agent, '')) <> 'codex-internal'";
   }
 
   private loadAll(source?: string): {
@@ -98,17 +120,16 @@ class SQLiteProvider implements ConversationProvider {
   }
 
   async get(id: string, source?: string): Promise<Conversation | null> {
-    if (source === 'opencode' || source === 'codex') {
-      const db = new Database(join(this.storagePath, '..', 'opencode.db'), { readonly: true });
-      try {
-        const row = db.prepare(`
-          SELECT CASE WHEN LOWER(COALESCE(agent, '')) = 'codex' THEN 'codex' ELSE 'opencode' END AS source
-          FROM session WHERE id = ?
-        `).get(id) as { source?: string } | undefined;
-        if (!row || row.source !== source) return null;
-      } finally {
-        db.close();
-      }
+    const db = new Database(join(this.storagePath, '..', 'opencode.db'), { readonly: true });
+    try {
+      const row = db.prepare('SELECT LOWER(COALESCE(agent, \'\')) AS agent FROM session WHERE id = ?')
+        .get(id) as { agent: string } | undefined;
+      if (!row || row.agent === 'codex-internal') return null;
+
+      const actualSource = row.agent === 'codex' ? 'codex' : 'opencode';
+      if ((source === 'opencode' || source === 'codex') && actualSource !== source) return null;
+    } finally {
+      db.close();
     }
     return this.storage.getConversationData(id);
   }
@@ -280,7 +301,53 @@ class WebDAVProvider implements ConversationProvider {
 }
 
 class SourceProvider implements ConversationProvider {
-  constructor(private database: SQLiteProvider, private sync?: ConversationProvider) {}
+  private refreshPromise?: Promise<SourceRefreshResult>;
+
+  constructor(
+    private database: SQLiteProvider,
+    private sync?: ConversationProvider,
+    private codex?: CodexSyncService
+  ) {}
+
+  async refresh(): Promise<SourceRefreshResult> {
+    if (!this.refreshPromise) {
+      this.refreshPromise = this.refreshSources().finally(() => {
+        this.refreshPromise = undefined;
+      });
+    }
+    return this.refreshPromise;
+  }
+
+  private async refreshSources(): Promise<SourceRefreshResult> {
+    const errors: SourceRefreshResult['errors'] = [];
+    let codex: CodexSyncResult | undefined;
+
+    if (this.codex) {
+      try {
+        codex = await this.codex.sync();
+      } catch (error) {
+        errors.push({
+          source: 'codex',
+          message: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+
+    try {
+      this.database.refresh();
+    } catch (error) {
+      errors.push({
+        source: 'opencode',
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+
+    return {
+      opencode: { refreshed: !errors.some(error => error.source === 'opencode') },
+      codex,
+      errors
+    };
+  }
 
   sources() {
     const sources = [
@@ -374,6 +441,20 @@ export function createApp(provider: ConversationProvider) {
     setHeaders: (res) => res.set('Cache-Control', 'no-cache, no-store, must-revalidate')
   }));
 
+  app.post('/api/refresh', async (_req, res) => {
+    if (!isMulti) {
+      res.json({ opencode: { refreshed: false }, errors: [] });
+      return;
+    }
+
+    try {
+      const result = await (provider as SourceProvider).refresh();
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: String(error) });
+    }
+  });
+
   if (isMulti) {
     app.get('/api/sources', (_req, res) => {
       res.json({ sources: (provider as SourceProvider).sources(), default: (provider as SourceProvider).sources()[0]?.id || '' });
@@ -450,18 +531,29 @@ function labelFor(source: ConversationProvider): string {
   return 'source';
 }
 
-export async function serve(storagePath: string, port: number, syncDir?: string) {
+export async function serve(storagePath: string, port: number, syncDir?: string, codexPath?: string) {
   const dbProvider = new SQLiteProvider(storagePath);
   const syncProvider = syncDir ? createSyncProvider(syncDir) : undefined;
-  const provider = new SourceProvider(dbProvider, syncProvider);
+  const dbPath = join(storagePath, '..', 'opencode.db');
+  const codexSync = codexPath ? new CodexSyncService(dbPath, codexPath) : undefined;
+  const provider = new SourceProvider(dbProvider, syncProvider, codexSync);
 
   const { app, close } = createApp(provider);
 
-  console.log(`OpenCode Web UI: http://localhost:${port}`);
-  console.log(`  Source: database (opencode.db)`);
-  if (syncDir) console.log(`  + sync files (${syncDir})`);
+  app.listen(port, () => {
+    console.log(`OpenCode Web UI: http://localhost:${port}`);
+    console.log(`  Source: database (opencode.db)`);
+    if (syncDir) console.log(`  + sync files (${syncDir})`);
 
-  app.listen(port, () => {});
+    void provider.refresh().then(result => {
+      if (result.codex) {
+        console.log(`  Codex refresh: ${result.codex.created} created, ${result.codex.updated} updated, ${result.codex.skipped} unchanged, ${result.codex.excluded} internal excluded`);
+      }
+      for (const error of result.errors) {
+        console.warn(`  ${error.source} refresh warning: ${error.message}`);
+      }
+    });
+  });
   process.on('SIGINT', () => { close(); process.exit(0); });
 }
 

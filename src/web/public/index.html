@@ -184,6 +184,20 @@ function api(path) {
   return path + (path.includes('?') ? '&' : '?') + 'source=' + encodeURIComponent(src);
 }
 
+async function refreshDataSources() {
+  stats.textContent = '同步中...';
+  const res = await fetch('/api/refresh', { method: 'POST' });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `刷新失败 (${res.status})`);
+  }
+  const data = await res.json();
+  if (data.errors?.length) {
+    console.warn('部分数据源刷新失败，继续读取现有数据库内容：', data.errors);
+  }
+  return data;
+}
+
 async function loadSources() {
   const res = await fetch('/api/sources');
   const data = await res.json();
@@ -334,6 +348,11 @@ searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch()
 function esc(s) { if (!s) return ''; return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 (async () => {
+  try {
+    await refreshDataSources();
+  } catch (error) {
+    console.warn('数据源刷新失败，将继续读取当前数据库内容：', error);
+  }
   await loadSources();
   await loadProjects();
   await loadConversations('');

@@ -11,7 +11,6 @@ export class OpenCodeStorage {
     this.storagePath = storagePath;
     const dbPath = join(storagePath, '..', 'opencode.db');
     this.db = new Database(dbPath, { readonly: true });
-    this.db.pragma('journal_mode = WAL');
     const columns = this.db.prepare('PRAGMA table_info(session)').all() as { name: string }[];
     this.sessionPathColumn = columns.some(c => c.name === 'directory') ? 'directory' : 'path';
   }

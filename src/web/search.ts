@@ -61,6 +61,7 @@ export class SearchIndex {
       FROM session s
       LEFT JOIN project p ON p.id = s.project_id
       JOIN message m ON m.session_id = s.id
+      WHERE LOWER(COALESCE(s.agent, '')) <> 'codex-internal'
       GROUP BY s.id
       ORDER BY s.time_created DESC
     `).all() as {
